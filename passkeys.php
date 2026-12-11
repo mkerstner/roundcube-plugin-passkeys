@@ -43,7 +43,7 @@ class passkeys extends rcube_plugin
     /** @var rcmail */
     private $rc;
 
-    /** @var rcube_passkeys_store */
+    /** @var rcube_passkeys_store|null Created on first use, see store() */
     private $store;
 
     /** @var array{credential: string, user: string, time: int}|null The verified passkey sign-in this login request completes */
@@ -56,12 +56,10 @@ class passkeys extends rcube_plugin
 
         $this->load_config();
 
-        // Expose localized strings to the client-side scripts as well.
-        $this->add_texts('localization/', true);
-
-        // The credential store is needed by every entry point.
-        require_once __DIR__ . '/lib/rcube_passkeys_store.php';
-        $this->store = new rcube_passkeys_store($this->rc->get_dbh());
+        // Server-side strings only: the client gets them, with the script, on the
+        // pages that use them (see client_setup()), not on every page and in
+        // every AJAX response.
+        $this->add_texts('localization/');
 
         // Add the passkey button to the login form itself, right below the
         // standard Login button. loginform_content is a core hook and the form
@@ -84,11 +82,8 @@ class passkeys extends rcube_plugin
             $this->register_action('plugin.passkeys.register', [$this, 'action_register']);
             $this->register_action('plugin.passkeys.update-challenge', [$this, 'action_update_challenge']);
             $this->register_action('plugin.passkeys.update', [$this, 'action_update']);
+            $this->register_action('plugin.passkeys.rename', [$this, 'action_rename']);
             $this->register_action('plugin.passkeys.remove', [$this, 'action_remove']);
-
-            $this->include_script('passkeys.js');
-            // Skin-independent stylesheet (works on any skin, not just elastic).
-            $this->include_stylesheet('passkeys.css');
         } elseif ($task == 'login') {
             // The login page short-circuits to rendering the login template for
             // unauthenticated requests (index.php), so plugin AJAX actions never
@@ -105,9 +100,38 @@ class passkeys extends rcube_plugin
             && $this->rc->output->type == 'html' && empty($_REQUEST['_framed'])
         ) {
             $this->rc->session->remove('passkeys_stale_prompt');
-            $this->include_script('passkeys.js');
+            $this->client_setup();
             $this->rc->output->set_env('passkeys_stale_prompt', true);
         }
+    }
+
+    /**
+     * Load the client script, stylesheet and strings into the page being
+     * rendered. Only the login form, Settings > Passkeys and the update prompt
+     * need them. Roundcube serves passkeys.min.js/.min.css when they exist
+     * (unless devel_mode is on).
+     */
+    private function client_setup()
+    {
+        $this->include_script('passkeys.js');
+        // Skin-independent stylesheet (works on any skin, not just elastic).
+        $this->include_stylesheet('passkeys.css');
+        $this->add_texts('localization/', true);
+    }
+
+    /**
+     * The credential store, created on first use (most requests never need it).
+     *
+     * @return rcube_passkeys_store
+     */
+    private function store()
+    {
+        if (!$this->store) {
+            require_once __DIR__ . '/lib/rcube_passkeys_store.php';
+            $this->store = new rcube_passkeys_store($this->rc->get_dbh());
+        }
+
+        return $this->store;
     }
 
     /**
@@ -145,8 +169,11 @@ class passkeys extends rcube_plugin
      */
     public function login_form_content($content)
     {
-        $this->include_script('passkeys.js');
-        $this->include_stylesheet('passkeys.css');
+        $this->client_setup();
+
+        // Offer passkeys in the username field's autofill list too (browsers
+        // with conditional mediation), see passkeys_autofill() in passkeys.js.
+        $this->rc->output->set_env('passkeys_autofill', (bool) $this->rc->config->get('passkeys_autofill', true));
 
         // "──── or sign in using passkeys ────"
         $content['buttons']['passkeys_sep'] = [
@@ -178,8 +205,10 @@ class passkeys extends rcube_plugin
         // No code: the server rejected the credentials, as opposed to a storage
         // error, the rate limit or an invalid request.
         if ($this->passkey_login && empty($args['code'])) {
-            $this->store->mark_stale($this->passkey_login['credential']);
-            $this->rc->output->show_message('passkeys.passkeystale', 'warning', null, true, 15);
+            $this->store()->mark_stale($this->passkey_login['credential']);
+            // Core has already queued its "Login failed."; passkeys.js shows the
+            // explanation in its place rather than as a second message.
+            $this->rc->output->set_env('passkeys_stale', true);
         }
 
         return $args;
@@ -192,7 +221,7 @@ class passkeys extends rcube_plugin
     public function login_after($args)
     {
         if (!$this->passkey_login) {
-            foreach ($this->store->list_by_user($this->rc->user->ID) as $cred) {
+            foreach ($this->store()->list_by_user($this->rc->user->ID) as $cred) {
                 if (!empty($cred['stale'])) {
                     $_SESSION['passkeys_stale_prompt'] = true;
                     break;
@@ -209,7 +238,7 @@ class passkeys extends rcube_plugin
      */
     public function password_change($args)
     {
-        if ($this->store->mark_user_stale($this->rc->user->ID)) {
+        if ($this->store()->mark_user_stale($this->rc->user->ID)) {
             $_SESSION['passkeys_stale_prompt'] = true;
         }
 
@@ -237,6 +266,7 @@ class passkeys extends rcube_plugin
      */
     public function settings_page()
     {
+        $this->client_setup();
         $this->register_handler('plugin.body', [$this, 'settings_form']);
 
         $this->rc->output->set_pagetitle($this->gettext('passkeys'));
@@ -250,7 +280,7 @@ class passkeys extends rcube_plugin
     public function settings_form()
     {
         $user_id = (int) $this->rc->user->ID;
-        $credentials = $this->store->list_by_user($user_id);
+        $credentials = $this->store()->list_by_user($user_id);
 
         $intro = html::p(['class' => 'hint'], rcube::Q($this->gettext('passkeysexplain')));
 
@@ -304,6 +334,14 @@ class passkeys extends rcube_plugin
                 'data-passkeys-update' => $row['id'],
             ], rcube::Q($this->gettext('updatepasskey'))) . ' ';
         }
+
+        $actions .= html::a([
+            'href' => '#',
+            'class' => 'button rename',
+            'title' => $this->gettext('renamepasskey'),
+            'data-passkeys-rename' => $row['id'],
+            'data-passkeys-label' => $row['label'],
+        ], rcube::Q($this->gettext('renamepasskey'))) . ' ';
 
         $actions .= html::a([
             'href' => '#',
@@ -366,7 +404,7 @@ class passkeys extends rcube_plugin
         // Exclude already-enrolled credentials so the same authenticator is not
         // registered twice.
         $exclude = [];
-        foreach ($this->store->list_by_user($user_id) as $cred) {
+        foreach ($this->store()->list_by_user($user_id) as $cred) {
             $exclude[] = self::b64url_decode($cred['credential_id']);
         }
 
@@ -425,7 +463,7 @@ class passkeys extends rcube_plugin
         $challenge = self::b64url_decode($stored_challenge);
         $client_data = self::b64url_decode(rcube_utils::get_input_string('_clientDataJSON', rcube_utils::INPUT_POST));
         $attestation = self::b64url_decode(rcube_utils::get_input_string('_attestationObject', rcube_utils::INPUT_POST));
-        $label = trim(rcube_utils::get_input_string('_label', rcube_utils::INPUT_POST));
+        $label = self::label(rcube_utils::get_input_string('_label', rcube_utils::INPUT_POST));
         $transports = rcube_utils::get_input_string('_transports', rcube_utils::INPUT_POST);
         $wrapped_secret = rcube_utils::get_input_string('_wrapped_secret', rcube_utils::INPUT_POST);
         $wrap_iv = rcube_utils::get_input_string('_wrap_iv', rcube_utils::INPUT_POST);
@@ -450,7 +488,7 @@ class passkeys extends rcube_plugin
         $credential_id = self::b64url_encode(self::bytes($data->credentialId));
         $aaguid = !empty($data->AAGUID) ? bin2hex(self::bytes($data->AAGUID)) : null;
 
-        $ok = $this->store->insert([
+        $ok = $this->store()->insert([
             'credential_id' => $credential_id,
             'user_id' => (int) $this->rc->user->ID,
             'public_key' => $data->credentialPublicKey,
@@ -490,7 +528,7 @@ class passkeys extends rcube_plugin
         $this->check_request();
 
         $cred_id = rcube_utils::get_input_string('_credential_id', rcube_utils::INPUT_POST);
-        $cred = $cred_id !== '' ? $this->store->get($this->rc->user->ID, $cred_id) : null;
+        $cred = $cred_id !== '' ? $this->store()->get($this->rc->user->ID, $cred_id) : null;
         $wa = $this->get_webauthn();
 
         if (!$cred || !$wa) {
@@ -546,7 +584,7 @@ class passkeys extends rcube_plugin
         $require_uv = (bool) $this->rc->config->get('passkeys_require_uv', true);
 
         $cred = is_array($pending) && $id !== '' && hash_equals($pending['credential'], $id)
-            ? $this->store->get($user_id, $id) : null;
+            ? $this->store()->get($user_id, $id) : null;
         $wa = $this->get_webauthn();
 
         if (!$cred || !$wa || $wrapped_secret === '' || $wrap_iv === '') {
@@ -563,12 +601,12 @@ class passkeys extends rcube_plugin
             $this->rc->output->send();
         }
 
-        if (!$this->store->update_secret($user_id, $id, $wrapped_secret, $wrap_iv, self::sign_count($auth_data, $cred))) {
+        if (!$this->store()->update_secret($user_id, $id, $wrapped_secret, $wrap_iv, self::sign_count($auth_data, $cred))) {
             $this->rc->output->show_message($this->gettext('passkeyupdateerror'), 'error');
             $this->rc->output->send();
         }
 
-        $this->rc->output->command('passkeys_update_row', $this->credential_row_data($this->store->get($user_id, $id)));
+        $this->rc->output->command('passkeys_update_row', $this->credential_row_data($this->store()->get($user_id, $id)));
         $this->rc->output->show_message($this->gettext('passkeyupdated'), 'confirmation');
         $this->rc->output->send();
     }
@@ -577,14 +615,18 @@ class passkeys extends rcube_plugin
      * AJAX (login page, via startup hook): issue an assertion challenge for a
      * discoverable passkey. No user is known yet — the authenticator returns
      * the user handle.
+     *
+     * _mode=conditional is the request the login page makes on load for
+     * passkey autofill; it fails silently, the button's request does not.
      */
     public function action_auth_challenge()
     {
         $this->check_request();
 
+        $mode = rcube_utils::get_input_string('_mode', rcube_utils::INPUT_POST) === 'conditional' ? 'conditional' : 'modal';
         $wa = $this->get_webauthn();
         if (!$wa) {
-            $this->login_error('libmissing');
+            $mode == 'conditional' ? $this->rc->output->send() : $this->login_error('libmissing');
         }
 
         $require_uv = (bool) $this->rc->config->get('passkeys_require_uv', true);
@@ -595,7 +637,7 @@ class passkeys extends rcube_plugin
             $args = $wa->getGetArgs([], $timeout, true, true, true, true, true, $require_uv);
         } catch (Throwable $e) {
             rcube::raise_error($e, true, false);
-            $this->login_error('loginfailed');
+            $mode == 'conditional' ? $this->rc->output->send() : $this->login_error('loginfailed');
         }
 
         $_SESSION['passkeys_auth_challenge'] = self::b64url_encode($wa->getChallenge()->getBinaryString());
@@ -603,6 +645,7 @@ class passkeys extends rcube_plugin
         $this->rc->output->command('passkeys_authenticate', [
             'args' => $args,
             'prf_salt' => self::b64url_encode($this->prf_salt()),
+            'mode' => $mode,
         ]);
         $this->rc->output->send();
     }
@@ -638,7 +681,7 @@ class passkeys extends rcube_plugin
         $signature = self::b64url_decode(rcube_utils::get_input_string('_signature', rcube_utils::INPUT_POST));
         $require_uv = (bool) $this->rc->config->get('passkeys_require_uv', true);
 
-        $cred = $id !== '' ? $this->store->get_by_credential_id($id) : null;
+        $cred = $id !== '' ? $this->store()->get_by_credential_id($id) : null;
         $user = $cred ? new rcube_user((int) $cred['user_id']) : null;
         $username = $user && $user->ID ? $user->get_username() : null;
 
@@ -666,7 +709,7 @@ class passkeys extends rcube_plugin
 
         // Advance the signature counter (cloned-authenticator detection) and
         // stamp last-used.
-        $this->store->update_sign_count($id, self::sign_count($auth_data, $cred));
+        $this->store()->update_sign_count($id, self::sign_count($auth_data, $cred));
 
         // The passkey is genuine but its stored password no longer works: send
         // the user to the password form rather than into a failed IMAP login.
@@ -698,11 +741,32 @@ class passkeys extends rcube_plugin
         $user_id = (int) $this->rc->user->ID;
         $cred_id = rcube_utils::get_input_string('_credential_id', rcube_utils::INPUT_POST);
 
-        if ($cred_id !== '' && $this->store->remove($user_id, $cred_id)) {
+        if ($cred_id !== '' && $this->store()->remove($user_id, $cred_id)) {
             $this->rc->output->command('passkeys_remove_row', $cred_id);
             $this->rc->output->show_message($this->gettext('passkeyremoved'), 'confirmation');
         } else {
             $this->rc->output->show_message($this->gettext('passkeyremoveerror'), 'error');
+        }
+
+        $this->rc->output->send();
+    }
+
+    /**
+     * AJAX: rename one of the current user's passkeys.
+     */
+    public function action_rename()
+    {
+        $this->check_request();
+
+        $user_id = (int) $this->rc->user->ID;
+        $cred_id = rcube_utils::get_input_string('_credential_id', rcube_utils::INPUT_POST);
+        $label = self::label(rcube_utils::get_input_string('_label', rcube_utils::INPUT_POST));
+
+        if ($cred_id !== '' && $label !== '' && $this->store()->rename($user_id, $cred_id, $label)) {
+            $this->rc->output->command('passkeys_update_row', $this->credential_row_data($this->store()->get($user_id, $cred_id)));
+            $this->rc->output->show_message($this->gettext('successfullysaved'), 'confirmation');
+        } else {
+            $this->rc->output->show_message($this->gettext('passkeyrenameerror'), 'error');
         }
 
         $this->rc->output->send();
@@ -881,6 +945,15 @@ class passkeys extends rcube_plugin
         }
 
         return $counter;
+    }
+
+    /**
+     * A passkey name as stored: trimmed and cut to the 128 characters the
+     * label column holds (longer input would fail on MySQL and PostgreSQL).
+     */
+    private static function label($label)
+    {
+        return mb_substr(trim((string) $label), 0, 128);
     }
 
     /**

@@ -2,13 +2,19 @@
     "name": "mkerstner/passkeys",
     "type": "roundcube-plugin",
     "description": "Optional passwordless passkey (WebAuthn/FIDO2) authentication for Roundcube. Each user may enrol one or more passkeys and sign in without a password; the standard username/password login and any 2FA plugins remain fully functional.",
+    "keywords": ["roundcube", "plugin", "passkeys", "passkey", "webauthn", "fido2", "passwordless", "login"],
     "license": "GPL-3.0-or-later",
+    "homepage": "https://github.com/mkerstner/roundcube-plugin-passkeys",
     "authors": [
         {
             "name": "Matthias Kerstner",
             "role": "Lead"
         }
     ],
+    "support": {
+        "issues": "https://github.com/mkerstner/roundcube-plugin-passkeys/issues",
+        "source": "https://github.com/mkerstner/roundcube-plugin-passkeys"
+    },
     "require": {
         "php": ">=8.1",
         "roundcube/plugin-installer": "~0.3.5",

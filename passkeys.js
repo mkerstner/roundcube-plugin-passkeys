@@ -27,6 +27,9 @@ if (window.rcmail) {
             }).on('click', 'a[data-passkeys-update]', function (e) {
                 e.preventDefault();
                 rcmail.passkeys_update($(this).attr('data-passkeys-update'));
+            }).on('click', 'a[data-passkeys-rename]', function (e) {
+                e.preventDefault();
+                rcmail.passkeys_rename($(this).attr('data-passkeys-rename'), $(this).attr('data-passkeys-label'));
             });
 
             // A typed password is kept only until the server answers.
@@ -72,7 +75,7 @@ rcube_webmail.prototype.passkeys_add = function () {
         return;
     }
 
-    this.passkeys_password_dialog('passkeys.addpasskey', 'passkeyaddhint', true, function (label, password) {
+    this.passkeys_dialog('passkeys.addpasskey', 'passkeyaddhint', { name: '', password: true }, function (label, password) {
         ref._passkeys_pending = { label: label, password: password };
         ref.http_post('plugin.passkeys.reg-challenge', { _password: password }, ref.set_busy(true, 'loading'));
     });
@@ -142,7 +145,7 @@ rcube_webmail.prototype.passkeys_update = function (cred_id) {
         return;
     }
 
-    this.passkeys_password_dialog('passkeys.updatepasskey', 'passkeyupdatehint', false, function (label, password) {
+    this.passkeys_dialog('passkeys.updatepasskey', 'passkeyupdatehint', { password: true }, function (label, password) {
         ref._passkeys_pending = { password: password };
         ref.http_post('plugin.passkeys.update-challenge', { _credential_id: cred_id, _password: password },
             ref.set_busy(true, 'loading'));
@@ -189,31 +192,57 @@ rcube_webmail.prototype.passkeys_update_auth = function (data) {
 };
 
 /**
- * Ask for the current password (and, when adding, a name for the passkey),
- * then call back with both.
+ * Rename a passkey: ask for the new name and save it.
  */
-rcube_webmail.prototype.passkeys_password_dialog = function (title, hint, with_name, callback) {
+rcube_webmail.prototype.passkeys_rename = function (cred_id, current) {
+    var ref = this;
+
+    this.passkeys_dialog('passkeys.renamepasskey', null, { name: current || '', button: 'save' }, function (label) {
+        if (label !== current) {
+            ref.http_post('plugin.passkeys.rename', { _credential_id: cred_id, _label: label }, ref.set_busy(true, 'loading'));
+        }
+    });
+};
+
+/**
+ * Ask for a name (fields.name: its initial value) and/or the current password
+ * (fields.password), then call back with both. Both are required when shown.
+ *
+ * @param {string}      title    Label of the dialog title
+ * @param {string|null} hint     Label of the explanation above the fields
+ * @param {object}      fields   {name, password, button}
+ * @param {function}    callback function(name, password)
+ */
+rcube_webmail.prototype.passkeys_dialog = function (title, hint, fields, callback) {
     var id = 'passkeys-dialog-' + new Date().getTime();
-    var name = $('<input>').attr({ type: 'text', id: id + '-name', 'class': 'form-control', maxlength: 128, 'data-submit': 1 });
+    var with_name = typeof fields.name === 'string';
+    var name = $('<input>').attr({ type: 'text', id: id + '-name', 'class': 'form-control', maxlength: 128, 'data-submit': 1 })
+        .val(fields.name || '');
     var password = $('<input>').attr({ type: 'password', id: id + '-pass', 'class': 'form-control',
         autocomplete: 'current-password', 'data-submit': 1 });
-    var content = $('<div>').addClass('passkeys-dialog')
-        .append($('<p>').addClass('hint').text(this.get_label(hint, 'passkeys')));
+    var content = $('<div>').addClass('passkeys-dialog');
 
+    if (hint) {
+        content.append($('<p>').addClass('hint').text(this.get_label(hint, 'passkeys')));
+    }
     if (with_name) {
         content.append(this.passkeys_dialog_field(name, this.get_label('passkeyname', 'passkeys')));
     }
-    content.append(this.passkeys_dialog_field(password, this.get_label('passkeypassword', 'passkeys')));
+    if (fields.password) {
+        content.append(this.passkeys_dialog_field(password, this.get_label('passkeypassword', 'passkeys')));
+    }
 
     this.simple_dialog(content, title, function () {
-        if (password.val() === '') {
-            password.focus();
+        var missing = with_name && $.trim(name.val()) === '' ? name : (fields.password && password.val() === '' ? password : null);
+
+        if (missing) {
+            missing.focus();
             return false;
         }
 
         callback($.trim(name.val()), password.val());
         return true;
-    }, { button: 'continue' });
+    }, { button: fields.button || 'continue' });
 
     (with_name ? name : password).focus();
 };
@@ -264,6 +293,11 @@ rcube_webmail.prototype.passkeys_row = function (o) {
         $actions.append($('<a>').attr({ href: '#', 'class': 'button update', 'data-passkeys-update': o.id })
             .text(this.get_label('updatepasskey', 'passkeys')), ' ');
     }
+
+    $actions.append($('<a>')
+        .attr({ href: '#', 'class': 'button rename', 'data-passkeys-rename': o.id, 'data-passkeys-label': o.label })
+        .attr('title', this.get_label('renamepasskey', 'passkeys'))
+        .text(this.get_label('renamepasskey', 'passkeys')), ' ');
 
     $actions.append($('<a>')
         .attr({ href: '#', 'class': 'button delete', 'data-passkeys-remove': o.id })
@@ -333,8 +367,49 @@ rcube_webmail.prototype.passkeys_stale_prompt = function () {
  * in using passkeys" divider never shows without a working button.
  */
 rcube_webmail.prototype.passkeys_init_login = function () {
+    if (this.env.passkeys_stale) {
+        this.passkeys_stale_notice();
+    }
+
     if (this.passkeys_supported()) {
         document.body.className += (document.body.className ? ' ' : '') + 'passkeys-available';
+
+        if (this.env.passkeys_autofill) {
+            this.passkeys_autofill();
+        }
+    }
+};
+
+/**
+ * Passkey autofill: where the browser supports conditional mediation, mark
+ * the username field so its suggestions include the user's passkeys, and wait
+ * in the background for one to be picked. The button aborts this wait and
+ * starts its own request; a failed button sign-in re-arms it.
+ */
+rcube_webmail.prototype.passkeys_autofill = function () {
+    var ref = this;
+    var user = document.getElementById('rcmloginuser');
+    var available = window.PublicKeyCredential && PublicKeyCredential.isConditionalMediationAvailable;
+
+    if (!user || !available) {
+        return;
+    }
+
+    PublicKeyCredential.isConditionalMediationAvailable().then(function (yes) {
+        if (yes && !ref._passkeys_modal) {
+            user.setAttribute('autocomplete', 'username webauthn');
+            ref.http_post('plugin.passkeys.auth-challenge', { _mode: 'conditional' });
+        }
+    }, function () { /* not available */ });
+};
+
+/**
+ * Stop waiting for a passkey picked from the autofill suggestions.
+ */
+rcube_webmail.prototype.passkeys_autofill_abort = function () {
+    if (this._passkeys_abort) {
+        this._passkeys_abort.abort();
+        this._passkeys_abort = null;
     }
 };
 
@@ -347,35 +422,97 @@ rcube_webmail.prototype.passkeys_login = function () {
         return false;
     }
 
+    // Browsers allow one pending request: end the autofill wait first.
+    this.passkeys_autofill_abort();
+    this._passkeys_modal = true;
+
     this.http_post('plugin.passkeys.auth-challenge', {}, this.set_busy(true, 'loading'));
     return false;
 };
 
 /**
+ * The login form was shown again because a passkey's password is out of date.
+ * Core has already shown its generic "Login failed." (a message queued before
+ * 'init' is displayed just before it): show the explanation in its place
+ * instead of as a second message.
+ */
+rcube_webmail.prototype.passkeys_stale_notice = function () {
+    var ref = this;
+    var display = this.display_message;
+
+    this.clear_messages();
+
+    // In case core's warning comes later in this page load, drop it too.
+    this.display_message = function (msg, type) {
+        return type == 'warning' ? null : display.apply(ref, arguments);
+    };
+    setTimeout(function () {
+        ref.display_message = display;
+    }, 0);
+
+    display.call(this, this.get_label('passkeystale', 'passkeys'), 'warning', 15000);
+};
+
+/**
  * Server callback: run navigator.credentials.get() with the PRF extension,
- * keep the PRF output, and submit the assertion for verification.
+ * keep the PRF output, and submit the assertion for verification. In
+ * "conditional" mode (autofill) the request waits until the user picks a
+ * passkey from the username field's suggestions, and ends silently when
+ * aborted.
  *
- * @param {object} data {args, prf_salt}
+ * @param {object} data {args, prf_salt, mode}
  */
 rcube_webmail.prototype.passkeys_authenticate = function (data) {
     var ref = this;
+    var conditional = data.mode == 'conditional';
     var args;
+
+    // An autofill challenge that arrives after the button was pressed is stale.
+    if (conditional && this._passkeys_modal) {
+        return;
+    }
 
     try {
         args = this.passkeys_options(data.args, this.passkeys_b64url_to_buf(data.prf_salt));
     } catch (e) {
-        this.display_message(this.get_label('weberror', 'passkeys'), 'error');
+        if (!conditional) {
+            this.passkeys_report_error(e);
+        }
         return;
+    }
+
+    if (conditional) {
+        this.passkeys_autofill_abort();
+        this._passkeys_abort = new AbortController();
+        args.mediation = 'conditional';
+        args.signal = this._passkeys_abort.signal;
     }
 
     navigator.credentials.get(args)
         .then(function (assertion) {
+            ref._passkeys_abort = null;
             ref._passkeys_prf = ref.passkeys_prf_result(assertion);
             ref.http_post('plugin.passkeys.assert', ref.passkeys_assertion_post(assertion), ref.set_busy(true, 'loading'));
         })
         .catch(function (err) {
-            ref.passkeys_report_error(err);
+            // The autofill wait ends quietly unless a picked passkey had no PRF.
+            if (!conditional || (err && err.message === 'no-prf')) {
+                ref.passkeys_report_error(err);
+            }
         });
+};
+
+/**
+ * A sign-in attempt ended without signing in: forget its PRF output and let
+ * the autofill suggestions offer passkeys again.
+ */
+rcube_webmail.prototype.passkeys_login_done = function () {
+    this._passkeys_prf = null;
+    this._passkeys_modal = false;
+
+    if (this.env.task == 'login' && this.env.passkeys_autofill && !this._passkeys_abort) {
+        this.passkeys_autofill();
+    }
 };
 
 /**
@@ -389,7 +526,7 @@ rcube_webmail.prototype.passkeys_unwrap = function (data) {
     var prf = this._passkeys_prf;
 
     if (!prf) {
-        this.display_message(this.get_label('weberror', 'passkeys'), 'error');
+        this.passkeys_report_error();
         return;
     }
 
@@ -405,8 +542,7 @@ rcube_webmail.prototype.passkeys_unwrap = function (data) {
             ref.passkeys_submit_login(data.username, new TextDecoder().decode(pt), data.credential);
         })
         .catch(function () {
-            ref._passkeys_prf = null;
-            ref.display_message(ref.get_label('weberror', 'passkeys'), 'error');
+            ref.passkeys_report_error();
         });
 };
 
@@ -417,20 +553,19 @@ rcube_webmail.prototype.passkeys_unwrap = function (data) {
  * @param {object} data {username}
  */
 rcube_webmail.prototype.passkeys_stale = function (data) {
-    this._passkeys_prf = null;
-
     $('#rcmloginuser').val(data.username);
     $('#rcmloginpwd').val('').focus();
 
     this.display_message(this.get_label('passkeystale', 'passkeys'), 'warning', 15000);
+    this.passkeys_login_done();
 };
 
 /**
  * Server callback: show a login error.
  */
 rcube_webmail.prototype.passkeys_login_error = function (msg) {
-    this._passkeys_prf = null;
     this.display_message(msg || this.get_label('weberror', 'passkeys'), 'error');
+    this.passkeys_login_done();
 };
 
 /**
@@ -582,8 +717,6 @@ rcube_webmail.prototype.passkeys_wrap = function (prf_bytes, plaintext) {
  * Map an exception from a WebAuthn ceremony to a user-facing message.
  */
 rcube_webmail.prototype.passkeys_report_error = function (err) {
-    this._passkeys_prf = null;
-
     if (err && (err.name == 'NotAllowedError' || err.name == 'AbortError')) {
         this.display_message(this.get_label('passkeycancelled', 'passkeys'), 'notice');
     } else if (err && err.message === 'no-prf') {
@@ -591,6 +724,8 @@ rcube_webmail.prototype.passkeys_report_error = function (err) {
     } else {
         this.display_message(this.get_label('weberror', 'passkeys'), 'error');
     }
+
+    this.passkeys_login_done();
 };
 
 /* ------------------------------------------------------------------ *

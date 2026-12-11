@@ -32,6 +32,16 @@ reasonably modern browser (Chrome/Edge 116+, Safari 18+, recent Firefox) and
 a PRF-capable authenticator. Devices without PRF cannot add a passkey (the
 user is told so); their password login is unaffected.
 
+## Signing in and managing passkeys
+
+- **Sign in with a passkey:** the button below the login form.
+- **Passkey autofill:** in browsers that support it (conditional mediation),
+  the username field's suggestions also list the user's passkeys, so picking
+  one signs in without pressing the button. Turn it off with
+  `passkeys_autofill`.
+- *Settings › Passkeys* lists the user's passkeys with when they were added
+  and last used, and lets them add, rename and remove passkeys.
+
 ## When the password changes
 
 A passkey holds a copy of the password from the time it was added (or last
@@ -73,7 +83,9 @@ The plugin is skin-independent and needs no per-skin files:
 
 - **Styles** are loaded from the plugin root (`passkeys.css`), not from a skin
   folder, so they apply on any skin — including skins that do not inherit from
-  `elastic`.
+  `elastic`. Script and styles load only on the pages that use them (login
+  form, *Settings › Passkeys*), minified (`passkeys.min.js`, `passkeys.min.css`)
+  unless Roundcube's `devel_mode` is on.
 - **The "Sign in with a passkey" button** is added to the login form via the
   core `loginform_content` hook, so it renders — with an "or sign in using
   passkeys" divider — directly below the standard Login button. Because the
@@ -88,7 +100,8 @@ Settings uses core templates and needs no skin work either.
 ## Requirements
 
 - Roundcube 1.6 or newer on PHP >= 8.1 with `ext-openssl`. Tested with
-  Roundcube 1.7.5 and 1.7.6 on PHP 8.3 and the PHP 8.6 release candidate.
+  Roundcube 1.7.5 to 1.7.7 on PHP 8.3 and 8.6; the CI runs the end-to-end test
+  against Roundcube 1.6.22 and 1.7.7 on PHP 8.1 to 8.6.
   `ext-sodium` is only used to verify Ed25519 passkeys when OpenSSL cannot.
 - The `lbuchs/webauthn` library (installed automatically via Composer).
 - HTTPS — WebAuthn only works over a secure context.
@@ -153,7 +166,8 @@ version from then on.
 
 See `config.inc.php.dist` — every option has a safe default, so no
 configuration is strictly required beyond enabling the plugin. The most
-important option in a multi-hostname setup is `passkeys_rp_id`.
+important option in a multi-hostname setup is `passkeys_rp_id`;
+`passkeys_autofill` turns the autofill suggestions on or off.
 
 ## Development
 
@@ -179,6 +193,17 @@ PasskeysSoftAuthenticator.install(window);
 ```
 
 It does not replace a test with a real browser and authenticator.
+
+After changing `passkeys.js` or `passkeys.css`, rebuild the minified files
+(the end-to-end test checks that `passkeys.min.js` is up to date):
+
+```bash
+sh dev/build.sh      # uses uglify-js and less from ROUNDCUBE_DIR/node_modules
+```
+
+The CI (`.github/workflows/e2e.yml`) runs the end-to-end test against the
+official Roundcube release tarballs; `dev/ci.sh` installs the plugin into an
+unpacked release and serves it, the same way locally.
 
 ## License
 

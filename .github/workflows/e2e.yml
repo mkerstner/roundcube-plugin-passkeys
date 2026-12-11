@@ -1,0 +1,74 @@
+# End-to-end test (dev/e2e.mjs) against released Roundcube versions: the
+# official "complete" tarball, this plugin installed as in the README's manual
+# installation (dev/ci.sh), and GreenMail with the accounts from
+# dev/compose.yaml.
+name: e2e
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: Roundcube ${{ matrix.roundcube }}, PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { roundcube: '1.6.22', php: '8.1' }
+          - { roundcube: '1.6.22', php: '8.3' }
+          - { roundcube: '1.7.7', php: '8.1' }
+          - { roundcube: '1.7.7', php: '8.3' }
+          - { roundcube: '1.7.7', php: '8.4' }
+          - { roundcube: '1.7.7', php: '8.5' }
+          - { roundcube: '1.7.7', php: '8.6' }
+
+    services:
+      mailhost:
+        image: greenmail/standalone
+        env:
+          GREENMAIL_OPTS: '-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=alice:alice-pass@example.net,bob:bob-pass@example.net,carol:carol-pass@example.net -Dgreenmail.users.login=email'
+        ports:
+          - 3143:3143
+          - 3025:3025
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: dom, fileinfo, intl, mbstring, openssl, pdo_sqlite, sqlite3
+          tools: composer
+          coverage: none
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download Roundcube ${{ matrix.roundcube }}
+        run: |
+          curl -sSLf "https://github.com/roundcube/roundcubemail/releases/download/${{ matrix.roundcube }}/roundcubemail-${{ matrix.roundcube }}-complete.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          echo "RC_DIR=$RUNNER_TEMP/roundcubemail-${{ matrix.roundcube }}" >> "$GITHUB_ENV"
+
+      - name: Install the plugin and serve Roundcube
+        run: |
+          sh dev/ci.sh "$RC_DIR" 8766 > "$RUNNER_TEMP/server.log" 2>&1 &
+          for i in $(seq 1 120); do curl -sf -o /dev/null http://localhost:8766/ && break; sleep 1; done
+          grep passkeys-ci "$RUNNER_TEMP/server.log"
+          curl -sf -o /dev/null http://localhost:8766/
+
+      - name: End-to-end test
+        # WebAuthn allows plain http only on localhost (not 127.0.0.1)
+        run: PASSKEYS_DEV_URL=http://localhost:8766 node dev/e2e.mjs
+
+      - name: Roundcube logs
+        if: always()
+        run: |
+          for f in "$RC_DIR"/logs/*.log; do [ -f "$f" ] && { echo "== $f"; cat "$f"; }; done
+          echo "== server"; cat "$RUNNER_TEMP/server.log" || true

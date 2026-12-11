@@ -10,6 +10,7 @@
  * locked out for a minute), carol (stale password). A rerun within a minute
  * waits for bob's lockout to expire. Exit code 1 when a check fails.
  */
+import { readFileSync } from 'node:fs';
 import './soft-authenticator.js';
 
 const { SoftAuthenticator, b64url, unb64url } = globalThis.PasskeysSoftAuthenticator;
@@ -223,7 +224,13 @@ async function passkeyAssert(browser, auth, { tamper } = {}) {
         return { challenge };
     }
     const data = authn.args[0];
-    const assertion = await auth.get(decodeOptions(data.args, data.prf_salt));
+    let assertion;
+    try {
+        assertion = await auth.get(decodeOptions(data.args, data.prf_salt));
+    } catch (e) {
+        // e.g. no passkey because enrolment already failed: report, don't crash
+        return { challenge: { status: 0, commands: [], raw: `authenticator: ${e.message}` } };
+    }
     const post = assertionPost(assertion);
     if (tamper) {
         tamper(post);
@@ -260,7 +267,13 @@ section('Login page');
 let page = await browser.loginPage();
 check(page.status === 200, 'login page loads');
 check(page.text.includes('id="passkeys-login-button"'), 'login form has the passkey button');
-check(/plugins\/passkeys\/passkeys\.css/.test(page.text) && /plugins\/passkeys\/passkeys\.js/.test(page.text), 'plugin CSS and JS are included');
+check(/plugins\/passkeys\/passkeys\.min\.css/.test(page.text) && /plugins\/passkeys\/passkeys\.min\.js/.test(page.text), 'the minified plugin CSS and JS are served');
+check(page.text.includes('"passkeys_autofill":true'), 'passkey autofill is enabled');
+// The minified script must be rebuilt (dev/build.sh) after every change to passkeys.js.
+const minJs = await (await fetch(`${BASE}/static.php/plugins/passkeys/passkeys.min.js`)).text();
+const methods = [...new Set(readFileSync(new URL('../passkeys.js', import.meta.url), 'utf8').match(/passkeys_\w+(?= = function)/g))];
+const stale = methods.filter((m) => !minJs.includes(m));
+check(methods.length > 20 && !stale.length, `passkeys.min.js is up to date with passkeys.js (${methods.length} methods)`, `missing: ${stale.join(', ')}`);
 const skin = page.text.match(/"skin":"([^"]+)"/)?.[1];
 const css = page.text.match(/skins\/([a-z0-9_-]+)\/styles\/styles\.min\.css/)?.[1];
 check(skin === css, `skin "${skin}" serves its own stylesheet`, `stylesheet from skins/${css}`);
@@ -275,7 +288,9 @@ check(res.status === 403, 'auth-challenge by GET is refused', `${res.status}`);
 res = await browser.ajax('login', 'plugin.passkeys.assert', { _id: 'x' }, { token: false });
 check(res.status === 403, 'assert without the request token is refused', describe(res));
 res = await browser.ajax('login', 'plugin.passkeys.auth-challenge');
-check(!!command(res, 'passkeys_authenticate'), 'auth-challenge with the token works', describe(res));
+check(command(res, 'passkeys_authenticate')?.args[0].mode === 'modal', 'auth-challenge with the token works', describe(res));
+res = await browser.ajax('login', 'plugin.passkeys.auth-challenge', { _mode: 'conditional' });
+check(command(res, 'passkeys_authenticate')?.args[0].mode === 'conditional', 'autofill gets its own (conditional) challenge', describe(res));
 
 section('Enrolment needs the typed password');
 await browser.signIn(ALICE);
@@ -291,6 +306,27 @@ check(enrolled.data?.args?.publicKey?.attestation === 'none', 'no attestation re
 check(!!command(enrolled.register, 'passkeys_add_row'), 'register stores the passkey', describe(enrolled.register));
 page = await browser.settingsList();
 check(page.text.includes('e2e key'), 'settings list shows the passkey');
+check(page.text.includes('"passkeys.renamepasskey"') && /plugins\/passkeys\/passkeys\.min\.js/.test(page.text), 'Settings > Passkeys has the script and strings');
+
+section('Script and strings only where used');
+page = await browser.request({ _task: 'mail' });
+check(!page.text.includes('"passkeys.') && !page.text.includes('plugins/passkeys/'), 'the mail page carries no passkeys strings or script');
+res = await browser.ajax('mail', 'list', { _mbox: 'INBOX' });
+check(res.status === 200 && !res.raw.includes('passkeys.'), 'AJAX responses carry no passkeys strings', res.raw.slice(0, 120));
+page = await browser.request({ _task: 'settings' });
+check(!page.text.includes('plugins/passkeys/'), 'other Settings pages load no passkeys script');
+
+section('Names');
+const long = 'x'.repeat(200);
+const longKey = await enrol(browser, new SoftAuthenticator({ origin: BASE }), long, ALICE[1]);
+check(command(longKey.register, 'passkeys_add_row')?.args[0].label === long.slice(0, 128), 'a long name is cut to 128 characters', describe(longKey.register));
+res = await browser.ajax('settings', 'plugin.passkeys.rename', { _credential_id: enrolled.cred.id, _label: '  Laptop  ' });
+check(command(res, 'passkeys_update_row')?.args[0].label === 'Laptop', 'rename stores the trimmed name', describe(res));
+check(row(await browser.settingsList(), enrolled.cred.id).includes('Laptop'), 'the list shows the new name');
+res = await browser.ajax('settings', 'plugin.passkeys.rename', { _credential_id: enrolled.cred.id, _label: '   ' });
+check(!command(res, 'passkeys_update_row') && /Could not rename/.test(message(res)), 'an empty name is refused', describe(res));
+res = await browser.ajax('settings', 'plugin.passkeys.rename', { _credential_id: enrolled.cred.id, _label: 'x' }, { token: false });
+check(res.status === 403, 'rename without the request token is refused', `${res.status}`);
 
 section('Login form on other pages');
 const sessauth = browser.cookies.get('roundcube_sessauth');
@@ -299,7 +335,7 @@ page = await browser.request({ _task: 'mail' });
 check(page.text.includes('"task":"login"') && page.text.includes('id="passkeys-login-button"'), 'login form after a session timeout has the passkey button');
 browser.cookies.set('roundcube_sessauth', sessauth);
 page = await browser.logout();
-check(page.text.includes('id="passkeys-login-button"') && /plugins\/passkeys\/passkeys\.js/.test(page.text), 'login form shown on logout has the passkey button');
+check(page.text.includes('id="passkeys-login-button"') && /plugins\/passkeys\/passkeys\.min\.js/.test(page.text), 'login form shown on logout has the passkey button');
 
 section('Passwordless sign-in');
 let signin = await passkeySignIn(browser, auth);
@@ -328,6 +364,8 @@ const bobAuth = new SoftAuthenticator({ origin: BASE });
 await browser.signIn(BOB);
 const bobKey = await enrol(browser, bobAuth, 'bob key', BOB[1]);
 check(!!command(bobKey.register, 'passkeys_add_row'), 'bob enrols a passkey', describe(bobKey.register));
+res = await browser.ajax('settings', 'plugin.passkeys.rename', { _credential_id: enrolled.cred.id, _label: 'stolen' });
+check(!command(res, 'passkeys_update_row'), 'bob cannot rename alice\'s passkey', describe(res));
 await browser.logout();
 await browser.loginPage();
 let bad = await passkeyAssert(browser, bobAuth);    // first use: the stored counter becomes 1
@@ -354,7 +392,10 @@ check(!!command(carolKey.register, 'passkeys_add_row'), 'carol enrols a passkey 
 await browser.logout();
 signin = await passkeySignIn(browser, carolAuth);
 check(signin.password === 'carol-old-pass' && signin.res?.status !== 302, 'the mail server rejects the passkey\'s old password', `${signin.res?.status}`);
-check(signin.res?.text.includes('Your password has changed since this passkey was set up'), 'the login page explains it', signin.res?.text.match(/display_message\([^)]*\)/g)?.join(' '));
+check(signin.res?.text.includes('"passkeys_stale":true') && signin.res.text.includes('"passkeys.passkeystale"'),
+    'the login page is told to explain it', signin.res?.text.match(/display_message\([^)]*\)/g)?.join(' '));
+check((signin.res?.text.match(/display_message\(/g) || []).length === 1,
+    'as one message: the client shows the explanation in place of core\'s "Login failed."', signin.res?.text.match(/display_message\([^)]*\)/g)?.join(' '));
 await browser.loginPage();
 const again = await passkeyAssert(browser, carolAuth);
 check(!command(again.assert, 'passkeys_unwrap') && command(again.assert, 'passkeys_stale')?.args[0].username === CAROL[0],

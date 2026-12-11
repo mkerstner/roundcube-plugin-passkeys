@@ -9,6 +9,7 @@
  *
  *   PasskeysSoftAuthenticator.install(window)          // credentials kept in localStorage
  *   PasskeysSoftAuthenticator.install(window, {prf: false})   // device without PRF
+ *   auth.pick()          // the user picks a passkey from the autofill suggestions
  *
  * Options: origin, store ({load(), save(list)}), prf (default true),
  * prfAtCreate (default true; false = report only "enabled" at create, like
@@ -260,8 +261,41 @@
             });
     };
 
+    /* Conditional mediation (autofill): the request waits until pick() stands
+       in for the user choosing a passkey from the suggestions, or until it is
+       aborted through options.signal. */
+    SoftAuthenticator.prototype.pick = function () {
+        if (!this._pick) {
+            throw new Error('no autofill request is waiting');
+        }
+        this._pick();
+    };
+
+    SoftAuthenticator.prototype.waiting = function () {
+        return !!this._pick;
+    };
+
     SoftAuthenticator.prototype.get = function (options) {
         var self = this, pk = options.publicKey;
+
+        if (options.mediation === 'conditional') {
+            return new Promise(function (resolve, reject) {
+                var aborted = function () {
+                    self._pick = null;
+                    reject(new DOMException('The operation was aborted.', 'AbortError'));
+                };
+                if (options.signal && options.signal.aborted) {
+                    return aborted();
+                }
+                self._pick = function () {
+                    self._pick = null;
+                    resolve(self.get({ publicKey: pk }));
+                };
+                if (options.signal) {
+                    options.signal.addEventListener('abort', aborted);
+                }
+            });
+        }
         var rpId = pk.rpId || new URL(this.origin).hostname;
         var allow = (pk.allowCredentials || []).map(function (c) { return b64url(c.id); });
         var list = this.store.load();
@@ -326,6 +360,8 @@
             var auth = new SoftAuthenticator(Object.assign({ origin: win.location.origin, store: localStore(win) }, opts));
             win.navigator.credentials.create = function (o) { return auth.create(o); };
             win.navigator.credentials.get = function (o) { return auth.get(o); };
+            // Autofill support, as the page asks for it before requesting.
+            win.PublicKeyCredential.isConditionalMediationAvailable = function () { return Promise.resolve(true); };
             return auth;
         },
     };

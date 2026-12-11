@@ -4,3 +4,4 @@
 
 # Development tooling (Docker instance, end-to-end test) is not part of releases.
 /dev export-ignore
+/.github export-ignore

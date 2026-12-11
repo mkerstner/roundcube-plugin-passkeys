@@ -26,6 +26,12 @@ $config['passkeys_require_uv'] = true;
 // WebAuthn ceremony timeout in seconds.
 $config['passkeys_timeout'] = 60;
 
+// Passkey autofill: browsers that support it (conditional mediation) also
+// offer the user's passkeys in the username field's suggestions, so signing
+// in needs no button. This marks the username field `autocomplete="username
+// webauthn"`, which takes precedence over login_autocomplete for that field.
+$config['passkeys_autofill'] = true;
+
 // Salt used to evaluate the WebAuthn PRF (hmac-secret) extension. The actual
 // entropy of the wrapping key comes from the authenticator's per-credential
 // secret; this salt only needs to stay constant across enrolment and login.

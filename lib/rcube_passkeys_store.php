@@ -215,6 +215,27 @@ class rcube_passkeys_store
     }
 
     /**
+     * Rename a credential's user-visible label.
+     *
+     * @param int    $user_id
+     * @param string $credential_id
+     * @param string $label
+     *
+     * @return bool
+     */
+    public function rename($user_id, $credential_id, $label)
+    {
+        $result = $this->db->query(
+            "UPDATE {$this->table} SET `label` = ? WHERE `user_id` = ? AND `credential_id` = ?",
+            (string) $label,
+            (int) $user_id,
+            (string) $credential_id
+        );
+
+        return $this->db->affected_rows($result) > 0;
+    }
+
+    /**
      * Delete a credential owned by the given user.
      *
      * @param int    $user_id
