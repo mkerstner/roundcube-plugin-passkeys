@@ -270,7 +270,9 @@ check(page.text.includes('id="passkeys-login-button"'), 'login form has the pass
 check(/plugins\/passkeys\/passkeys\.min\.css/.test(page.text) && /plugins\/passkeys\/passkeys\.min\.js/.test(page.text), 'the minified plugin CSS and JS are served');
 check(page.text.includes('"passkeys_autofill":true'), 'passkey autofill is enabled');
 // The minified script must be rebuilt (dev/build.sh) after every change to passkeys.js.
-const minJs = await (await fetch(`${BASE}/static.php/plugins/passkeys/passkeys.min.js`)).text();
+// Its URL as the page has it: static.php/… in Roundcube 1.7, plugins/… in 1.6.
+const minSrc = page.text.match(/src="([^"]*plugins\/passkeys\/passkeys\.min\.js[^"]*)"/)?.[1]?.replace(/&amp;/g, '&');
+const minJs = minSrc ? await (await fetch(new URL(minSrc, `${BASE}/`))).text() : '';
 const methods = [...new Set(readFileSync(new URL('../passkeys.js', import.meta.url), 'utf8').match(/passkeys_\w+(?= = function)/g))];
 const stale = methods.filter((m) => !minJs.includes(m));
 check(methods.length > 20 && !stale.length, `passkeys.min.js is up to date with passkeys.js (${methods.length} methods)`, `missing: ${stale.join(', ')}`);
