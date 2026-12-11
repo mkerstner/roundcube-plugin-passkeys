@@ -267,6 +267,8 @@ class passkeys extends rcube_plugin
     public function settings_page()
     {
         $this->client_setup();
+        // For telling the password manager about removed passkeys.
+        $this->rc->output->set_env('passkeys_rp_id', $this->rp_id());
         $this->register_handler('plugin.body', [$this, 'settings_form']);
 
         $this->rc->output->set_pagetitle($this->gettext('passkeys'));
@@ -456,8 +458,7 @@ class passkeys extends rcube_plugin
         $this->rc->session->remove('passkeys_reg_challenge');
 
         if (!$wa || !$stored_challenge) {
-            $this->rc->output->show_message($this->gettext('passkeyadderror'), 'error');
-            $this->rc->output->send();
+            $this->register_error('passkeyadderror');
         }
 
         $challenge = self::b64url_decode($stored_challenge);
@@ -471,8 +472,7 @@ class passkeys extends rcube_plugin
 
         // Without the PRF-wrapped password the passkey could never sign in.
         if ($wrapped_secret === '' || $wrap_iv === '') {
-            $this->rc->output->show_message($this->gettext('noprf'), 'error');
-            $this->rc->output->send();
+            $this->register_error('noprf');
         }
 
         try {
@@ -481,8 +481,7 @@ class passkeys extends rcube_plugin
             $data = $wa->processCreate($client_data, $attestation, $challenge, $require_uv, true, false);
         } catch (Throwable $e) {
             rcube::raise_error($e, true, false);
-            $this->rc->output->show_message($this->gettext('passkeyadderror'), 'error');
-            $this->rc->output->send();
+            $this->register_error('passkeyadderror');
         }
 
         $credential_id = self::b64url_encode(self::bytes($data->credentialId));
@@ -502,8 +501,7 @@ class passkeys extends rcube_plugin
         ]);
 
         if (!$ok) {
-            $this->rc->output->show_message($this->gettext('passkeyadderror'), 'error');
-            $this->rc->output->send();
+            $this->register_error('passkeyadderror');
         }
 
         $row = $this->credential_row_data([
@@ -688,7 +686,12 @@ class passkeys extends rcube_plugin
         if (!$username) {
             // Unknown passkey, e.g. removed here but still on the device. Only
             // a well-formed id goes into the log (no forged log lines).
-            $this->rc->log_login('passkey ' . (preg_match('/^[A-Za-z0-9_-]{1,64}/', $id, $m) ? substr($m[0], 0, 16) : '?'), true);
+            $wellformed = preg_match('/^[A-Za-z0-9_-]{1,1400}$/', $id);
+            $this->rc->log_login('passkey ' . ($wellformed ? substr($id, 0, 16) : '?'), true);
+            if ($wellformed) {
+                // Lets the client tell the password manager to drop it.
+                $this->rc->output->command('passkeys_unknown_credential', ['id' => $id, 'rp_id' => $this->rp_id()]);
+            }
             $this->login_error('loginfailed');
         }
 
@@ -847,6 +850,18 @@ class passkeys extends rcube_plugin
         }
 
         return null;
+    }
+
+    /**
+     * Refuse a registration and end the request. The browser has already
+     * created the passkey on the authenticator or in the password manager, so
+     * the client asks it to drop it again (passkeys_discard in passkeys.js).
+     */
+    private function register_error($label)
+    {
+        $this->rc->output->command('passkeys_discard');
+        $this->rc->output->show_message($this->gettext($label), 'error');
+        $this->rc->output->send();
     }
 
     /**

@@ -306,9 +306,18 @@ check(enrolled.data && !('password' in enrolled.data) && !enrolled.challenge.raw
 check(enrolled.data?.args?.publicKey?.authenticatorSelection?.residentKey === 'required', 'discoverable credential requested');
 check(enrolled.data?.args?.publicKey?.attestation === 'none', 'no attestation requested', enrolled.data?.args?.publicKey?.attestation);
 check(!!command(enrolled.register, 'passkeys_add_row'), 'register stores the passkey', describe(enrolled.register));
+
+// A provider without PRF (e.g. KeePassXC up to 2.8.0): the passkey is refused,
+// and the client is told to have the password manager delete it again.
+const noPrfAuth = new SoftAuthenticator({ origin: BASE, prf: false });
+const noPrfKey = await enrol(browser, noPrfAuth, 'no PRF', ALICE[1]);
+check(!command(noPrfKey.register, 'passkeys_add_row') && !!command(noPrfKey.register, 'passkeys_discard')
+    && /does not support the WebAuthn PRF extension/.test(message(noPrfKey.register)),
+    'a passkey without PRF is refused and discarded', describe(noPrfKey.register));
 page = await browser.settingsList();
 check(page.text.includes('e2e key'), 'settings list shows the passkey');
 check(page.text.includes('"passkeys.renamepasskey"') && /plugins\/passkeys\/passkeys\.min\.js/.test(page.text), 'Settings > Passkeys has the script and strings');
+check(page.text.includes(`"passkeys_rp_id":"${new URL(BASE).hostname}"`), 'and the RP ID for telling the password manager about removed passkeys');
 
 section('Script and strings only where used');
 page = await browser.request({ _task: 'mail' });
@@ -360,6 +369,13 @@ const first = await passkeyAssert(browser, synced);
 check(!!command(first.assert, 'passkeys_unwrap'), 'and signs in', describe(first.assert));
 res = await browser.ajax('login', 'plugin.passkeys.assert', first.post);
 check(!command(res, 'passkeys_unwrap'), 'replaying its assertion in the same session is rejected (single-use challenge)', describe(res));
+
+section('Unknown passkey');
+await browser.loginPage();
+const orphan = await passkeyAssert(browser, noPrfAuth);   // still in that "password manager", unknown here
+const unknown = command(orphan.assert, 'passkeys_unknown_credential')?.args[0];
+check(unknown?.id === noPrfKey.cred.id && unknown?.rp_id === new URL(BASE).hostname && !command(orphan.assert, 'passkeys_unwrap'),
+    'signing in with a passkey unknown here reports it for the password manager to delete', describe(orphan.assert));
 
 section('Lockout (bob)');
 const bobAuth = new SoftAuthenticator({ origin: BASE });

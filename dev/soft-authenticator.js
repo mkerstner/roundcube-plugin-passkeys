@@ -14,7 +14,8 @@
  * Options: origin, store ({load(), save(list)}), prf (default true),
  * prfAtCreate (default true; false = report only "enabled" at create, like
  * authenticators that need a separate get() for the first PRF output),
- * counter (default true; false = no signature counter, always 0).
+ * counter (default true; false = no signature counter, always 0), browserPrf
+ * (install() only; false = report a browser without PRF support).
  */
 (function (root) {
     'use strict';
@@ -261,6 +262,17 @@
             });
     };
 
+    /* WebAuthn Signal API: the site says it does not know this passkey (any
+       more), so a password manager deletes it. Calls are kept in signals. */
+    SoftAuthenticator.prototype.signalUnknown = function (o) {
+        this.signals = this.signals || [];
+        this.signals.push(o);
+        this.store.save(this.store.load().filter(function (c) {
+            return !(c.rpId === o.rpId && c.id === o.credentialId);
+        }));
+        return Promise.resolve();
+    };
+
     /* Conditional mediation (autofill): the request waits until pick() stands
        in for the user choosing a passkey from the suggestions, or until it is
        aborted through options.signal. */
@@ -362,6 +374,12 @@
             win.navigator.credentials.get = function (o) { return auth.get(o); };
             // Autofill support, as the page asks for it before requesting.
             win.PublicKeyCredential.isConditionalMediationAvailable = function () { return Promise.resolve(true); };
+            // What the browser reports about itself (opts.browserPrf: false = a browser without PRF).
+            win.PublicKeyCredential.getClientCapabilities = function () {
+                return Promise.resolve({ 'extension:prf': !opts || opts.browserPrf !== false });
+            };
+            // Signal API, as a password manager that supports it: drops the passkey (calls in auth.signals).
+            win.PublicKeyCredential.signalUnknownCredential = function (o) { return auth.signalUnknown(o); };
             return auth;
         },
     };

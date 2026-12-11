@@ -30,7 +30,19 @@ server never sends the session's password to the browser.
 Because this relies on the PRF extension, passwordless login requires a
 reasonably modern browser (Chrome/Edge 116+, Safari 18+, recent Firefox) and
 a PRF-capable authenticator. Devices without PRF cannot add a passkey (the
-user is told so); their password login is unaffected.
+user is told whether the browser or the passkey's provider lacks it); their
+password login is unaffected.
+
+The passkey's provider needs PRF as well. Hardware security keys with the
+CTAP2 `hmac-secret` extension work (users report YubiKeys working). KeePassXC
+does not support PRF yet: up to 2.8.0 it cannot be used; support is planned
+for KeePassXC 2.8.1 (KeePassXC-Browser has its part since 1.10.4).
+
+By the time a passkey without PRF is refused, the browser has already stored
+it. The plugin then asks the password manager to delete it again, and does
+the same for passkeys removed in *Settings › Passkeys* or found unknown at
+sign-in (WebAuthn Signal API). Password managers that do not support that
+API keep the entry, which the user can delete by hand.
 
 ## Signing in and managing passkeys
 

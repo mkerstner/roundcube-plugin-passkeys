@@ -75,10 +75,26 @@ rcube_webmail.prototype.passkeys_add = function () {
         return;
     }
 
+    this.passkeys_browser_prf();
     this.passkeys_dialog('passkeys.addpasskey', 'passkeyaddhint', { name: '', password: true }, function (label, password) {
         ref._passkeys_pending = { label: label, password: password };
         ref.http_post('plugin.passkeys.reg-challenge', { _password: password }, ref.set_busy(true, 'loading'));
     });
+};
+
+/**
+ * Find out whether the browser itself supports PRF, to say whether the
+ * browser or the passkey's provider lacks it if a new passkey has none
+ * (undefined: the browser cannot tell).
+ */
+rcube_webmail.prototype.passkeys_browser_prf = function () {
+    var ref = this;
+
+    if (window.PublicKeyCredential && PublicKeyCredential.getClientCapabilities) {
+        PublicKeyCredential.getClientCapabilities().then(function (caps) {
+            ref._passkeys_browser_prf = caps['extension:prf'];
+        }, function () { /* unknown */ });
+    }
 };
 
 /**
@@ -107,6 +123,9 @@ rcube_webmail.prototype.passkeys_create = function (data) {
     navigator.credentials.create(args)
         .then(function (credential) {
             created = credential;
+            // Created on the authenticator / in the password manager: if it is
+            // not added after all, passkeys_discard() asks to drop it again.
+            ref._passkeys_created = { rpId: args.publicKey.rp && args.publicKey.rp.id, id: credential.id };
             return ref.passkeys_obtain_prf(credential, salt);
         })
         .then(function (prf) {
@@ -129,8 +148,36 @@ rcube_webmail.prototype.passkeys_create = function (data) {
             }, ref.set_busy(true, 'loading'));
         })
         .catch(function (err) {
-            ref.passkeys_report_error(err);
+            ref.passkeys_discard();
+            ref.passkeys_report_error(err, 'enrol');
         });
+};
+
+/**
+ * Server callback (and after a failed enrolment): the passkey just created
+ * was not added, so ask the password manager to delete it again.
+ */
+rcube_webmail.prototype.passkeys_discard = function () {
+    var created = this._passkeys_created;
+
+    this._passkeys_created = null;
+
+    if (created) {
+        this.passkeys_signal_unknown(created.rpId, created.id);
+    }
+};
+
+/**
+ * Tell the user's password manager that a passkey is unknown here, so it can
+ * delete it: after a refused enrolment, a removal in Settings, or a sign-in
+ * with a passkey that was removed (WebAuthn Signal API; not every password
+ * manager supports it, and browsers without it simply skip this).
+ */
+rcube_webmail.prototype.passkeys_signal_unknown = function (rp_id, cred_id) {
+    if (rp_id && cred_id && window.PublicKeyCredential && PublicKeyCredential.signalUnknownCredential) {
+        PublicKeyCredential.signalUnknownCredential({ rpId: rp_id, credentialId: cred_id })
+            .catch(function () { /* best effort */ });
+    }
 };
 
 /**
@@ -187,7 +234,7 @@ rcube_webmail.prototype.passkeys_update_auth = function (data) {
             ref.http_post('plugin.passkeys.update', post, ref.set_busy(true, 'loading'));
         })
         .catch(function (err) {
-            ref.passkeys_report_error(err);
+            ref.passkeys_report_error(err, 'use');
         });
 };
 
@@ -319,6 +366,7 @@ rcube_webmail.prototype.passkeys_row = function (o) {
 rcube_webmail.prototype.passkeys_add_row = function (o) {
     var $table = $('#passkeys-list');
 
+    this._passkeys_created = null;
     $table.find('tr.passkeys-empty-row').remove();
     $table.find('tbody').prepend(this.passkeys_row(o));
 };
@@ -343,6 +391,9 @@ rcube_webmail.prototype.passkeys_remove_row = function (cred_id) {
             .text(this.get_label('nopasskeys', 'passkeys'));
         $table.find('tbody').append($('<tr>').addClass('passkeys-empty-row').append($cell));
     }
+
+    // Removed here: the password manager need not offer it any more.
+    this.passkeys_signal_unknown(this.env.passkeys_rp_id, cred_id);
 };
 
 /**
@@ -497,7 +548,7 @@ rcube_webmail.prototype.passkeys_authenticate = function (data) {
         .catch(function (err) {
             // The autofill wait ends quietly unless a picked passkey had no PRF.
             if (!conditional || (err && err.message === 'no-prf')) {
-                ref.passkeys_report_error(err);
+                ref.passkeys_report_error(err, 'use');
             }
         });
 };
@@ -558,6 +609,16 @@ rcube_webmail.prototype.passkeys_stale = function (data) {
 
     this.display_message(this.get_label('passkeystale', 'passkeys'), 'warning', 15000);
     this.passkeys_login_done();
+};
+
+/**
+ * Server callback: the passkey used to sign in is not (or no longer) known
+ * here, e.g. it was removed in Settings but is still in the password manager.
+ *
+ * @param {object} data {id, rp_id}
+ */
+rcube_webmail.prototype.passkeys_unknown_credential = function (data) {
+    this.passkeys_signal_unknown(data.rp_id, data.id);
 };
 
 /**
@@ -715,12 +776,23 @@ rcube_webmail.prototype.passkeys_wrap = function (prf_bytes, plaintext) {
 
 /**
  * Map an exception from a WebAuthn ceremony to a user-facing message.
+ *
+ * @param {Error}  err
+ * @param {string} context 'enrol' (adding a passkey) or 'use' (signing in,
+ *                         updating): decides how a missing PRF is explained
  */
-rcube_webmail.prototype.passkeys_report_error = function (err) {
+rcube_webmail.prototype.passkeys_report_error = function (err, context) {
+    var noprf;
+
     if (err && (err.name == 'NotAllowedError' || err.name == 'AbortError')) {
         this.display_message(this.get_label('passkeycancelled', 'passkeys'), 'notice');
     } else if (err && err.message === 'no-prf') {
-        this.display_message(this.get_label('noprf', 'passkeys'), 'error');
+        if (context == 'enrol') {
+            noprf = this._passkeys_browser_prf === false ? 'noprfbrowser' : 'noprf';
+        } else {
+            noprf = 'noprfuse';
+        }
+        this.display_message(this.get_label(noprf, 'passkeys'), 'error', 15000);
     } else {
         this.display_message(this.get_label('weberror', 'passkeys'), 'error');
     }
